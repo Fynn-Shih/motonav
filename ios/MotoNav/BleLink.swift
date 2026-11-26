@@ -777,6 +777,9 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             if !buildingsSupported { buildingsSupported = true; MapFeeder.shared.onBuildingCapability() }
             return
         }
+        if s.hasPrefix("MC,") || s.hasPrefix("MV,") || s.hasPrefix("MZ,") || s.hasPrefix("MS,") || s.hasPrefix("MO,") {
+            Settings.shared.compassReply(s); return
+        }
         let parts = s.split(separator: ",").map(String.init)
         if parts.first == "V",parts.count>=3 {
             screenBattery=Int(parts[1]).flatMap{(0...100).contains($0) ? $0:nil}

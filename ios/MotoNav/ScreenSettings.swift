@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 「圆屏」标签的分类设置入口：六组，每项设置只在一处编辑。
-/// 显示与地图 / 按键与电源 / 开机设置 / 音乐控制 / G 仪表与校准 / 连接管理（连接管理入口由 ContentView 提供）。
+/// 显示与地图 / 按键与电源 / 开机设置 / 音乐控制 / 罗盘与校准 / 连接管理（连接管理入口由 ContentView 提供）。
 enum ScreenSettingGroup: String, Identifiable, CaseIterable {
     case display, keysPower, boot, music, gauge, connection
     var id: String { rawValue }
@@ -11,7 +11,7 @@ enum ScreenSettingGroup: String, Identifiable, CaseIterable {
         case .keysPower: return "按键与电源"
         case .boot: return "开机设置"
         case .music: return "音乐控制"
-        case .gauge: return "G 仪表与校准"
+        case .gauge: return "罗盘与校准"
         case .connection: return "连接管理"
         }
     }
@@ -21,7 +21,7 @@ enum ScreenSettingGroup: String, Identifiable, CaseIterable {
         case .keysPower: return "实体按键 · 供电休眠 · 省电"
         case .boot: return "开机动画 · 提示音"
         case .music: return "授权 · 歌词"
-        case .gauge: return "实时仪表 · 安装校准"
+        case .gauge: return "实时航向 · 磁偏置 · 零点"
         case .connection: return "换屏 · 配对 · 时间"
         }
     }
@@ -31,7 +31,7 @@ enum ScreenSettingGroup: String, Identifiable, CaseIterable {
         case .keysPower: return "button.top.right.press"
         case .boot: return "power"
         case .music: return "music.note"
-        case .gauge: return "speedometer"
+        case .gauge: return "location.north.line"
         case .connection: return "antenna.radiowaves.left.and.right"
         }
     }
@@ -288,64 +288,65 @@ struct ScreenMusicSettings: View {
     }
 }
 
-// MARK: - G 仪表与校准（实时仪表、记录及安装校准；单一入口，不再重复）
+// MARK: - 罗盘与校准（QMC5883P：实时航向、三轴原值、硬铁偏置与零点）
 
 struct ScreenGaugeSettings: View {
     @ObservedObject private var settings = Settings.shared
     @ObservedObject private var ble = BleLink.shared
-    @State private var reference = 1
-    @State private var angle = 0
+    @State private var tick = 0
     private var connected: Bool { ble.isReady && ble.verified }
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
     var body: some View {
         CardView {
-            Text("实时仪表与记录").foregroundColor(AppTheme.text).bold()
-            NavigationLink(destination: GDashboardView()) {
-                Label("G 仪表与记录", systemImage: "scope").foregroundColor(AppTheme.cyan)
+            Text("实时航向").foregroundColor(AppTheme.text).bold()
+            if connected {
+                HStack(alignment: .center, spacing: 18) {
+                    ZStack {
+                        Circle().stroke(AppTheme.sub, lineWidth: 1).frame(width: 92, height: 92)
+                        Image(systemName: "location.north.fill")
+                            .font(.system(size: 40))
+                            .foregroundColor(AppTheme.cyan)
+                            .rotationEffect(.degrees(Double(max(0, settings.compassHeading))))
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(settings.compassHeading >= 0 ? "\(settings.compassHeading)°" : "--")
+                            .font(.system(size: 34, weight: .semibold)).monospacedDigit()
+                            .foregroundColor(AppTheme.text)
+                        Text("X \(settings.compassX)   Y \(settings.compassY)   Z \(settings.compassZ)")
+                            .font(.caption).monospacedDigit().foregroundColor(AppTheme.sub)
+                        Text(settings.compassMessage).font(.caption).foregroundColor(AppTheme.sub)
+                    }
+                }
+                Text("航向来自 QMC5883P 三轴磁场；箭头指北，转车时跟着转。").font(.caption).foregroundColor(AppTheme.sub)
+            } else {
+                Text("连接圆屏后读取板载 QMC5883P 罗盘。").font(.caption).foregroundColor(AppTheme.sub)
             }
-            Text("G 值是本地传感器估计；断开手机仍可使用。").font(.caption).foregroundColor(AppTheme.sub)
         }
         CardView {
-            Text("安装校准").foregroundColor(AppTheme.text).bold()
-            if settings.deviceIMUSupported {
-                Text("保持实际安装倾角，进入 G 值页后停车静置约 3 秒会自动校准，无需水平放置。其他安装朝向可在下方手动调整。").font(.caption)
-                Picker("车头参考方向", selection: $reference) {
-                    Text("屏幕背面指向车头").tag(0)
-                    Text("充电口朝后（默认）").tag(1)
-                    Text("右侧边缘指向车头").tag(2)
-                }
-                HStack(spacing: 18) {
-                    VStack {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 9).stroke(AppTheme.sub, lineWidth: 2).frame(width: 48, height: 58)
-                            Circle().stroke(AppTheme.sub, lineWidth: 1).frame(width: 32, height: 32)
-                            Capsule().fill(AppTheme.sub).frame(width: 14, height: 4).offset(y: 29)
-                            if reference == 0 { Image(systemName: "arrow.up.right").foregroundColor(AppTheme.accent) }
-                            if reference == 1 { Rectangle().fill(AppTheme.accent).frame(width: 36, height: 4).offset(y: -29) }
-                            if reference == 2 { Rectangle().fill(AppTheme.accent).frame(width: 4, height: 46).offset(x: 24) }
-                        }
-                        Text(reference == 0 ? "由屏幕指向背面" : reference == 1 ? "远离充电口为前" : "充电口朝后时的右侧").font(.caption2)
-                    }
-                    VStack {
-                        Image(systemName: reference == 0 ? "arrow.down.backward" : reference == 1 ? "arrow.up" : "arrow.right")
-                            .font(.largeTitle).rotationEffect(.degrees(Double(angle)))
-                        Text("参考方向 → 车头").font(.caption2)
-                    }
-                    Text("\(angle)°").monospacedDigit()
-                }.accessibilityLabel("安装参考：\(reference == 0 ? "屏幕背面" : reference == 1 ? "充电口朝后" : "充电口朝后时的右侧")，车头角度 \(angle) 度")
-                RotationDial(degrees: $angle)
-                Text("图中充电口在后方，远离充电口为前方，左右以面朝前方为准。默认角度 0°；其他安装方向按图示顺时针调节车头角度。保持静止 3 秒；参考方向接近竖直时请换一个方向。").font(.caption)
-                Button("静止 3 秒并校准") { settings.calibrateDevice(reference: reference, angle: angle) }
-                    .disabled(!connected || !settings.deviceCalibrationRead || settings.deviceCalibrating)
-                Text(settings.deviceCalibrationStatus).font(.caption)
-                Text("只有圆屏确认校准成功才会保存；失败后保留上次校准。").font(.caption)
-                Button("重新读取校准状态") { ble.sendOnce("#GQ") }.disabled(!connected)
-                    .foregroundColor(AppTheme.cyan)
-            } else {
-                Text("连接支持的新版圆屏固件后，可使用 G 值估计与安装校准。").font(.caption).foregroundColor(AppTheme.sub)
+            Text("硬铁校准").foregroundColor(AppTheme.text).bold()
+            Text("车身铁件会让磁场整体偏移。把车原地缓慢转一整圈（约 10 秒），系统取三轴最大与最小的中点作为偏置。").font(.caption)
+            HStack(spacing: 12) {
+                Button("开始采集") { ble.send("#MCA,1") }.disabled(!connected)
+                Button("保存") { ble.send("#MCA,2") }.disabled(!connected)
+                Button("清除") { ble.send("#MCA,0") }.disabled(!connected).foregroundColor(AppTheme.accent)
             }
+            Text("样本：\(settings.compassCalCount)").font(.caption).monospacedDigit().foregroundColor(AppTheme.sub)
+            Text("样本少于 50 不会保存；失败时保留上一次偏置。").font(.caption).foregroundColor(AppTheme.sub)
         }
-        .onAppear { reference = settings.mountReference; angle = settings.mountAngle }
-        .onChange(of: settings.mountReference) { reference = $0 }
-        .onChange(of: settings.mountAngle) { angle = $0 }
+        CardView {
+            Text("零点对齐").foregroundColor(AppTheme.text).bold()
+            Text("车头方向固定后，点一下把当前朝向记作 0°。").font(.caption)
+            Button("以当前朝向为零点") { ble.send("#MCZ") }.disabled(!connected)
+            Text(settings.compassMessage).font(.caption).foregroundColor(AppTheme.sub)
+            Text("只做硬铁偏置与零点；QMC5883P 没有倾角补偿，车身倾斜时航向会有几度误差。").font(.caption).foregroundColor(AppTheme.sub)
+        }
+        .onReceive(timer) { _ in
+            guard connected else { return }
+            tick += 1
+            ble.sendOnce("#MC?")
+            if tick % 4 == 0 { ble.sendOnce("#MV?") }
+            if tick % 8 == 0 { ble.sendOnce("#MZ?") }
+        }
     }
 }
