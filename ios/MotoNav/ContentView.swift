@@ -693,7 +693,9 @@ struct ContentView: View {
                 .font(.footnote).foregroundColor(settings.amapKeyInUse.isEmpty ? Color.orange : ContentView.sub)
             Text("和风天气：\(weather.host.isEmpty || weather.key.isEmpty ? "未配置（可选）" : "已配置")")
                 .font(.footnote).foregroundColor(ContentView.sub)
-            Button(settings.keysMissing ? "去填写" : "修改") { showKeys = true }
+            Text("WiFi 仪表盘：\(settings.dashHostInUse.isEmpty ? "未配置（只走 BLE）" : "\(settings.dashHostInUse):\(settings.dashPort)")")
+                .font(.footnote).foregroundColor(settings.dashHostInUse.isEmpty ? Color.orange : ContentView.sub)
+            Button(settings.keysMissing ? "去填写" : "修改 Key / 仪表盘") { showKeys = true }
                 .foregroundColor(ContentView.cyan)
         }
     }

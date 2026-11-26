@@ -202,6 +202,23 @@ final class Settings: ObservableObject {
     /// 高德 key 没填（打开 App 时提醒）
     var keysMissing: Bool { amapKeyInUse.isEmpty }
 
+    /// SSD201 仪表盘 UDP 地址；留空表示仍走原来的 BLE 圆屏链路。
+    @Published var dashHost: String {
+        didSet {
+            ud.set(dashHost.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "dash_host")
+            BleLink.shared.refreshDashUdp()
+        }
+    }
+    @Published var dashPort: Int {
+        didSet {
+            let port = (1...65535).contains(dashPort) ? dashPort : 12346
+            ud.set(port, forKey: "dash_port")
+            BleLink.shared.refreshDashUdp()
+        }
+    }
+    var dashHostInUse: String { dashHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var dashUdpEnabled: Bool { !dashHostInUse.isEmpty }
+
     /// 把高德 key 交给高德：搜索服务换成新 key 重建，导航用的 key 也一起换
     func applyAmapKey() {
         AMapServices.shared().apiKey = amapKeyInUse
@@ -218,6 +235,9 @@ final class Settings: ObservableObject {
 
     private init() {
         amapKey = ud.string(forKey: "key_amap") ?? ""
+        dashHost = ud.string(forKey: "dash_host") ?? ""
+        let savedPort = ud.object(forKey: "dash_port") as? Int ?? 12346
+        dashPort = (1...65535).contains(savedPort) ? savedPort : 12346
         theme = Self.themeOrder.contains(ud.integer(forKey: "map_theme")) && ud.object(forKey: "map_theme") != nil ? ud.integer(forKey: "map_theme") : 1
         rotationDeg = ud.object(forKey: "screen_rot_deg") as? Int
             ?? ((ud.object(forKey: "screen_rot") as? Int ?? 0) & 3) * 90   // 老版本只存了 0~3 档
