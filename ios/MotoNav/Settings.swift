@@ -202,6 +202,23 @@ final class Settings: ObservableObject {
     /// 高德 key 没填（打开 App 时提醒）
     var keysMissing: Bool { amapKeyInUse.isEmpty }
 
+    /// SSD201 仪表盘 UDP 地址；留空表示仍走原来的 BLE 圆屏链路。
+    @Published var dashHost: String {
+        didSet {
+            ud.set(dashHost.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "dash_host")
+            BleLink.shared.refreshDashUdp()
+        }
+    }
+    @Published var dashPort: Int {
+        didSet {
+            let port = (1...65535).contains(dashPort) ? dashPort : 12346
+            ud.set(port, forKey: "dash_port")
+            BleLink.shared.refreshDashUdp()
+        }
+    }
+    var dashHostInUse: String { dashHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var dashUdpEnabled: Bool { !dashHostInUse.isEmpty }
+
     /// 把高德 key 交给高德：搜索服务换成新 key 重建，导航用的 key 也一起换
     func applyAmapKey() {
         AMapServices.shared().apiKey = amapKeyInUse
@@ -218,6 +235,9 @@ final class Settings: ObservableObject {
 
     private init() {
         amapKey = ud.string(forKey: "key_amap") ?? ""
+        dashHost = ud.string(forKey: "dash_host") ?? ""
+        let savedPort = ud.object(forKey: "dash_port") as? Int ?? 12346
+        dashPort = (1...65535).contains(savedPort) ? savedPort : 12346
         theme = Self.themeOrder.contains(ud.integer(forKey: "map_theme")) && ud.object(forKey: "map_theme") != nil ? ud.integer(forKey: "map_theme") : 1
         rotationDeg = ud.object(forKey: "screen_rot_deg") as? Int
             ?? ((ud.object(forKey: "screen_rot") as? Int ?? 0) & 3) * 90   // 老版本只存了 0~3 档
@@ -480,6 +500,46 @@ final class Settings: ObservableObject {
             }
         } else { applyBrightness(lv, force: force) }
     }
+    // MARK: - v9.109 罗盘（QMC5883P，协议 #MC?/#MV?/#MZ?/#MCA,x/#MCZ）
+
+    /// 航向 0~359；-1 = 罗盘不在位，-2 = 读取失败
+    @Published var compassHeading = -1
+    @Published var compassX = 0
+    @Published var compassY = 0
+    @Published var compassZ = 0
+    @Published var compassCalCount = 0
+    @Published var compassMessage = "等待圆屏回复"
+
+    func compassReply(_ s: String) {
+        let p = s.split(separator: ",").map(String.init)
+        guard let tag = p.first else { return }
+        switch tag {
+        case "MC":
+            if p.count >= 2, let h = Int(p[1]) {
+                compassHeading = h
+                if h == -1 { compassMessage = "罗盘不在位（0x2C 无应答）" }
+                else if h == -2 { compassMessage = "读取失败" }
+                else { compassMessage = "已连接" }
+            }
+        case "MV":
+            if p.count >= 3, let x = Int(p[1]), let y = Int(p[2]) { compassX = x; compassY = y }
+        case "MZ":
+            if p.count >= 2, let z = Int(p[1]) { compassZ = z }
+        case "MS":
+            if p.count >= 3 {
+                compassCalCount = Int(p[2]) ?? 0
+                switch p[1] {
+                case "1": compassMessage = "正在采集：把车缓慢转一圈"
+                case "2": compassMessage = compassCalCount >= 50 ? "偏置已保存（\(compassCalCount) 个样本）" : "样本太少（\(compassCalCount)），请重转一圈"
+                default: compassMessage = "偏置已清除"
+                }
+            }
+        case "MO":
+            compassMessage = "零点已更新"
+        default:
+            break
+        }
+    }
 }
 
 /// 当天日出、日落时间（NOAA 简化公式，精度在几分钟以内，够切换昼夜配色用；和安卓版一样）
@@ -523,4 +583,5 @@ enum SunTimes {
         guard let rise = calc(true), let set = calc(false) else { return nil }
         return (Int(rise * 60), Int(set * 60))
     }
+
 }

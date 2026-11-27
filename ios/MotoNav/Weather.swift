@@ -5,7 +5,7 @@ import SwiftUI
 /// Same endpoints, units and screen protocol as Android QWeatherClient.
 final class Weather: ObservableObject {
     static let shared = Weather()
-    @Published var info = "在圆屏切换到天气页查询"
+    @Published var info = "等待定位后查询天气"
     @Published var detail = "尚未查询天气"
     var host: String { UserDefaults.standard.string(forKey: "qw_host") ?? "" }
     var key: String { UserDefaults.standard.string(forKey: "qw_key") ?? "" }

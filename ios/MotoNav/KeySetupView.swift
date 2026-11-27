@@ -8,6 +8,8 @@ struct KeySetupView: View {
     @ObservedObject var settings = Settings.shared
     @Environment(\.dismiss) private var dismiss
     @State private var amapIn = Settings.shared.amapKey
+    @State private var dashHostIn = Settings.shared.dashHost
+    @State private var dashPortIn = String(Settings.shared.dashPort)
     @State private var copied = false
 
     private var bundleID: String { Bundle.main.bundleIdentifier ?? "" }
@@ -16,7 +18,7 @@ struct KeySetupView: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("高德用于搜索、导航、普通底图和卫星图；和风天气用于圆屏天气。请使用自己的服务账号 Key，只保存在这台手机上。")
+                    Text("高德用于搜索、导航、普通底图和卫星图；和风天气用于仪表盘天气。请使用自己的服务账号 Key，只保存在这台手机上。")
                         .font(.subheadline).foregroundColor(ContentView.sub)
 
                     // 高德
@@ -51,10 +53,27 @@ struct KeySetupView: View {
                     }
 
                     CardView {
+                        Text("WiFi 仪表盘").foregroundColor(AppTheme.text).bold()
+                        Text("填板子局域网 IP 后，BLE 圆屏链路保留，同时把导航状态经 UDP 镜像到 SSD201；留空则只走 BLE。").font(.caption).foregroundColor(ContentView.sub)
+                        keyField("板子 IP，例如 192.168.0.113", text: $dashHostIn)
+                        HStack {
+                            TextField("UDP 端口", text: $dashPortIn)
+                                .textFieldStyle(.plain)
+                                .foregroundColor(AppTheme.text)
+                                .keyboardType(.numberPad)
+                                .disableAutocorrection(true)
+                                .textInputAutocapitalization(.never)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(ContentView.bg))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(ContentView.stroke, lineWidth: 1))
+                    }
+
+                    CardView {
                         WeatherSettingsView()
                     }
 
-                    PillButton(title: "保存地图 Key", color: ContentView.pink) { save() }
+                    PillButton(title: "保存 Key 和仪表盘", color: ContentView.pink) { save() }
                     Button("以后再说") { dismiss() }
                         .font(.subheadline).foregroundColor(ContentView.sub)
                         .frame(maxWidth: .infinity)
@@ -95,6 +114,9 @@ struct KeySetupView: View {
         let oldAmap = settings.amapKeyInUse
         settings.amapKey = amapIn
         if settings.amapKeyInUse != oldAmap { settings.applyAmapKey() }     // 马上生效，不用重启
+        settings.dashHost = dashHostIn.trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = Int(dashPortIn.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 12346
+        settings.dashPort = (1...65535).contains(port) ? port : 12346
         dismiss()
     }
 }

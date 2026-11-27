@@ -103,6 +103,8 @@ final class BleLink: NSObject, ObservableObject {
     private var lastBulkProgressAt=0.0
     private var attWriteStartedAt=0.0
     private var lastATTTraceAt=0.0
+    private let udpDash = UdpDashSender()
+    private var udpDashEnabled: Bool { Settings.shared.dashUdpEnabled }
 
     /// 圆屏发来的通知（主线程回调）
     var onNotify: ((String) -> Void)?
@@ -120,6 +122,36 @@ final class BleLink: NSObject, ObservableObject {
             if let self = self, self.idleSuspended { self.idleSuspended = false; self.connect() }   // 空闲断开后回前台自动重连
         })
         setHeartbeat(BleIdlePolicy.fastTick)
+        refreshDashUdp()
+    }
+
+    /// 配置 SSD201 UDP 附加链路。BLE 圆屏链路始终保留；UDP 只作为并行镜像。
+    func refreshDashUdp() {
+        let settings = Settings.shared
+        udpDash.configure(host: settings.dashHostInUse, port: UInt16(settings.dashPort))
+        DispatchQueue.main.async { [weak self] in
+            self?.syncPhoneClock(force: true)
+            if Settings.shared.dashUdpEnabled,
+               !Weather.shared.host.isEmpty, !Weather.shared.key.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    Weather.shared.request()
+                }
+            }
+        }
+    }
+
+    private func recordUdpSent(_ msg: String) {
+        sentCount += 1
+        if msg != "P" { lastSent = msg }
+        lastWriteAt = Date()
+    }
+
+    /// 板端本期解析 `#O,米,分钟,最高车速`；旧 BLE 链路用 `#O米/分钟/最高车速`，UDP 出口前转成板端格式。
+    private func normalizeUdpMessage(_ msg: String) -> String {
+        guard msg.hasPrefix("#O"), !msg.hasPrefix("#O,") else { return msg }
+        let parts = msg.dropFirst(2).split(separator: "/")
+        guard parts.count == 3 else { return msg }
+        return "#O,\(parts[0]),\(parts[1]),\(parts[2])"
     }
 
     // MARK: - 心跳与后台省电
@@ -150,9 +182,16 @@ final class BleLink: NSObject, ObservableObject {
         requestBuildingCapability()
         MusicBridge.shared.syncLyrics()
         MusicBridge.shared.pollMetadata()
+        if udpDashEnabled, !Weather.shared.host.isEmpty, !Weather.shared.key.isEmpty {
+            Weather.shared.request()
+        }
+        if udpDashEnabled {
+            udpDash.send("P")
+            recordUdpSent("P")
+        }
         if isReady, queue.isEmpty, !bulkQ.hasData,
            Date().timeIntervalSince(lastWriteAt) > 1.5 {
-            send("P")
+            sendOnce("P")
         }
         idlePowerSaving()
     }
@@ -182,17 +221,25 @@ final class BleLink: NSObject, ObservableObject {
     var bluetoothAvailable:Bool {central.state == .poweredOn}
 
     var connectionSummary:String {
+        var ble: String
         if isReady {
-            if !verified { return "请按圆屏提示完成配对" }
-            let name=screenName.isEmpty ? "圆屏":screenName
-            return name+" 已连接"+(screenBattery.map{" · \($0)%"+(screenCharging ? " 充电中":"")} ?? "")
+            if !verified { ble = "请按圆屏提示完成配对" }
+            else {
+                let name=screenName.isEmpty ? "圆屏":screenName
+                ble = name+" 已连接"+(screenBattery.map{" · \($0)%"+(screenCharging ? " 充电中":"")} ?? "")
+            }
+        } else if status.contains("权限") { ble = "请在 iPhone 设置中允许蓝牙访问" }
+        else if status.contains("没打开") { ble = "请打开 iPhone 蓝牙" }
+        else if status.contains("搜索") { ble = "正在搜索圆屏…" }
+        else if status.contains("连接") && !status.contains("未连接") { ble = "正在连接圆屏…" }
+        else if status.contains("不可用") || status.contains("找不到") { ble = "圆屏暂不可用，请检查电源后重试" }
+        else { ble = "圆屏未连接" }
+
+        if udpDashEnabled {
+            let wifi = "WiFi 仪表盘 \(Settings.shared.dashHostInUse):\(Settings.shared.dashPort)"
+            return ble + " · " + wifi
         }
-        if status.contains("权限") { return "请在 iPhone 设置中允许蓝牙访问" }
-        if status.contains("没打开") { return "请打开 iPhone 蓝牙" }
-        if status.contains("搜索") { return "正在搜索圆屏…" }
-        if status.contains("连接") && !status.contains("未连接") { return "正在连接圆屏…" }
-        if status.contains("不可用") || status.contains("找不到") { return "圆屏暂不可用，请检查电源后重试" }
-        return "圆屏未连接"
+        return ble
     }
 
     // MARK: - 连接
@@ -232,7 +279,7 @@ final class BleLink: NSObject, ObservableObject {
         connectionRetries=0;retryAfter=0
         wantConnected = true
         idleSuspended = false
-        setHeartbeat(BleIdlePolicy.fastTick)          // 空闲断开停过心跳：重连时重建（后台空闲下个心跳会再放慢）
+        setHeartbeat(BleIdlePolicy.fastTick)
         guard central.state == .poweredOn else { status = "蓝牙没打开"; return }
         if let p = peripheral,p.state == .connected {
             if !isReady { discover(p) };return
@@ -314,12 +361,23 @@ final class BleLink: NSObject, ObservableObject {
     }
 
     func syncPhoneClock(force:Bool=false) {
-        guard isReady,verified else{return}
+        guard isReady || udpDashEnabled else { return }
         let now=Date()
         if let message=phoneClock.message(wall:now.timeIntervalSince1970,uptime:ProcessInfo.processInfo.systemUptime,
             offset:TimeZone.current.secondsFromGMT(for:now),force:force){sendClock(message)}
     }
     private func sendClock(_ message:String) {
+        if udpDashEnabled {
+            if message.hasPrefix("#TIME,") {
+                let parts = message.dropFirst(6).split(separator: ",")
+                if parts.count >= 2, let epoch = Int64(parts[0]), let tz = Int(parts[1]) {
+                    udpDash.syncClock(epoch: epoch, tz: tz)
+                }
+            } else {
+                udpDash.send(message)
+                recordUdpSent(message)
+            }
+        }
         guard isReady,let p=peripheral,let rx=rxChar else {return}
         let data=Data(message.utf8)
         // #TIME is 22 bytes in UTC+8, exceeding a default 20-byte command write.
@@ -342,9 +400,24 @@ final class BleLink: NSObject, ObservableObject {
         return "NAV"                                    // 导航方向、到达 A
     }
 
+    private let udpMirrorKeys: Set<String> = [
+        "NAV", "RESET", "#v", "#e", "#p", "#z", "#y", "#x", "#h",
+        "#O", "#W", "#WX", "P", "#g", "#k", "#j", "#t", "#n"
+    ]
+
+    private func sendUdpText(_ wireMsg: String) {
+        guard udpDashEnabled else { return }
+        let k = keyOf(wireMsg)
+        guard udpMirrorKeys.contains(k) || wireMsg == "C" else { return }
+        udpDash.send(wireMsg)
+        recordUdpSent(wireMsg)
+    }
+
     /// 发一条文字消息（同类型只留最新）
     func send(_ msg: String) {
         if msg.hasPrefix("#TIME,"){sendClock(msg);return}
+        let wireMsg = normalizeUdpMessage(msg)
+        if udpDashEnabled { sendUdpText(wireMsg) }
         let oneShot = ["#GM", "#TM", "#CTL", "#PS", "#BS", "#GC", "#GQ", "#GS"]
         if oneShot.contains(keyOf(msg)) { sendOnce(msg); return }
         let k = keyOf(msg)
@@ -428,7 +501,32 @@ final class BleLink: NSObject, ObservableObject {
     /// 发一份小地图大块数据（地图块 / 路线）。同类型还没发完的旧数据直接作废。
     /// 每片：'M' 类型 编号 总片数(2) 片序号(2) 总字节(4) 偏移(4) + 数据
     func sendBulk(type: Int, id: Int, data: Data) {
+        let udpRouteTypes = Set([MapFeeder.TYPE_ROUTE, MapFeeder.TYPE_RASTER])
+        if udpDashEnabled, udpRouteTypes.contains(type) {
+            let payload = 496   /* 15-byte header + 496 bytes = 511 UDP payload */
+            let parts = (data.count + payload - 1) / payload
+            let total = data.count
+            if parts > 0 && parts <= 128 {
+                MapPipelineTrace.event("bulk-udp", ["type": type, "id": id, "bytes": total, "parts": parts, "payload": payload])
+                for p in 0..<parts {
+                    let off = p * payload
+                    let len = min(payload, total - off)
+                    var pkt = Data([UInt8(ascii: "M"), UInt8(type), UInt8(id & 0xFF),
+                                    UInt8(parts & 0xFF), UInt8((parts >> 8) & 0xFF),
+                                    UInt8(p & 0xFF), UInt8((p >> 8) & 0xFF),
+                                    UInt8(total & 0xFF), UInt8((total >> 8) & 0xFF),
+                                    UInt8((total >> 16) & 0xFF), UInt8((total >> 24) & 0xFF),
+                                    UInt8(off & 0xFF), UInt8((off >> 8) & 0xFF),
+                                    UInt8((off >> 16) & 0xFF), UInt8((off >> 24) & 0xFF)])
+                    pkt.append(data.subdata(in: off..<(off + len)))
+                    udpDash.sendData(pkt)
+                }
+                bulkKB += total / 1024
+            }
+        }
+
         guard isReady else { return }
+
         if type==3,bulkPending(type:type,id:id) {return}
         let payload = maxWrite - BULK_HEADER
         if payload < 100 { return }                     // 没协商到大数据包就不发
@@ -777,6 +875,9 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             if !buildingsSupported { buildingsSupported = true; MapFeeder.shared.onBuildingCapability() }
             return
         }
+        if s.hasPrefix("MC,") || s.hasPrefix("MV,") || s.hasPrefix("MZ,") || s.hasPrefix("MS,") || s.hasPrefix("MO,") {
+            Settings.shared.compassReply(s); return
+        }
         let parts = s.split(separator: ",").map(String.init)
         if parts.first == "V",parts.count>=3 {
             screenBattery=Int(parts[1]).flatMap{(0...100).contains($0) ? $0:nil}
@@ -821,5 +922,78 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             return
         }
         onNotify?(s)
+    }
+}
+
+/// SSD201 仪表盘 UDP 发送器。只支持局域网 IPv4 地址；本期不接收板子回报。
+private final class UdpDashSender {
+    private var sock: Int32 = -1
+    private var host = ""
+    private var port: UInt16 = 12346
+    private let queue = DispatchQueue(label: "motonav.udp-dash", qos: .utility)
+
+    deinit {
+        if sock >= 0 { close(sock) }
+    }
+
+    func configure(host: String, port: UInt16) {
+        queue.async {
+            guard host != self.host || port != self.port else { return }
+            if self.sock >= 0 { close(self.sock); self.sock = -1 }
+            self.host = host
+            self.port = port
+        }
+    }
+
+    func send(_ message: String) {
+        let data = Data(message.utf8)
+        queue.async { self.write(data) }
+    }
+
+    func sendData(_ data: Data) {
+        queue.async { self.write(data) }
+    }
+
+    /// 板端时钟走 8080 端口的 `/time`；UDP 文本帧不解析 `#TIME`。
+    func syncClock(epoch: Int64, tz: Int) {
+        queue.async {
+            guard !self.host.isEmpty,
+                  let url = URL(string: "http://\(self.host):8080/time?e=\(epoch)&z=\(tz)") else { return }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 3
+            URLSession.shared.dataTask(with: request).resume()
+        }
+    }
+
+    private func write(_ data: Data) {
+        guard !host.isEmpty, data.count > 0 else { return }
+        let addr = inet_addr(host)
+        guard addr != 0xffffffff else { return }
+
+        if sock < 0 {
+            sock = socket(AF_INET, SOCK_DGRAM, 0)
+            guard sock >= 0 else { return }
+        }
+
+        var sa = sockaddr_in()
+        sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sa.sin_family = sa_family_t(AF_INET)
+        sa.sin_port = port.bigEndian
+        sa.sin_addr = in_addr(s_addr: addr)
+
+        data.withUnsafeBytes { buf in
+            guard let ptr = buf.baseAddress else { return }
+            withUnsafePointer(to: &sa) { addrPtr in
+                addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockAddrPtr in
+                    _ = sendto(sock, ptr, buf.count, 0,
+                               sockAddrPtr,
+                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        // 板端 UDP 缓冲不大；大块分包每片留 12 ms 间隔，避免连续突发丢片。
+        if data.first == UInt8(ascii: "M") {
+            Thread.sleep(forTimeInterval: 0.012)
+        }
     }
 }
