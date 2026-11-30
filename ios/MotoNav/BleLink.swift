@@ -75,7 +75,7 @@ final class BleLink: NSObject, ObservableObject {
     private var mapMeter=BleMapWireMeter()
     private var lastWasCommand=false
     private var lastBackpressureAt=0.0
-    var mapBytesPerSecond:Double? {mapMeter.rate}
+    var mapBytesPerSecond:Double? {mapMeter.rate ?? (dashLinkActive && !isReady ? 200_000 : nil)}
     private var lastState: [String: String] = [:]          // 文字状态（重连后补发）
     private var stateOrder: [String] = []
     private var lastImg: [Int: (w: Int, h: Int, data: Data)] = [:]
@@ -106,6 +106,13 @@ final class BleLink: NSObject, ObservableObject {
     private let udpDash = UdpDashSender()
     private var udpDashEnabled: Bool { Settings.shared.dashUdpEnabled }
 
+    /// WiFi 仪表盘链路是否启用（已填板端地址）。
+    var dashLinkActive: Bool { udpDashEnabled }
+    /// 任一链路可用于地图确认/重发（BLE 圆屏或 WiFi UDP 仪表盘）。
+    var mapLinkActive: Bool { isReady || udpDashEnabled }
+    /// 建筑底图能力：BLE 探测通过，或仅走 WiFi（板端 raster 支持建筑调色板）。
+    var mapBuildingsEnabled: Bool { buildingsSupported || (udpDashEnabled && !isReady) }
+
     /// 圆屏发来的通知（主线程回调）
     var onNotify: ((String) -> Void)?
 
@@ -122,6 +129,12 @@ final class BleLink: NSObject, ObservableObject {
             if let self = self, self.idleSuspended { self.idleSuspended = false; self.connect() }   // 空闲断开后回前台自动重连
         })
         setHeartbeat(BleIdlePolicy.fastTick)
+        udpDash.onAck = { [weak self] line in
+            let parts = line.split(separator: ",").map(String.init)
+            guard parts.first == "K", parts.count >= 3,
+                  let t = Int(parts[1]), let id = Int(parts[2]) else { return }
+            self?.handleMapAck(type: t, id: id, fromUdp: true)
+        }
         refreshDashUdp()
     }
 
@@ -501,27 +514,17 @@ final class BleLink: NSObject, ObservableObject {
     /// 发一份小地图大块数据（地图块 / 路线）。同类型还没发完的旧数据直接作废。
     /// 每片：'M' 类型 编号 总片数(2) 片序号(2) 总字节(4) 偏移(4) + 数据
     func sendBulk(type: Int, id: Int, data: Data) {
-        let udpRouteTypes = Set([MapFeeder.TYPE_ROUTE, MapFeeder.TYPE_RASTER])
-        if udpDashEnabled, udpRouteTypes.contains(type) {
+        if udpDashEnabled, Self.udpRouteTypes.contains(type) {
             let payload = 496   /* 15-byte header + 496 bytes = 511 UDP payload */
-            let parts = (data.count + payload - 1) / payload
-            let total = data.count
-            if parts > 0 && parts <= 128 {
-                MapPipelineTrace.event("bulk-udp", ["type": type, "id": id, "bytes": total, "parts": parts, "payload": payload])
-                for p in 0..<parts {
-                    let off = p * payload
-                    let len = min(payload, total - off)
-                    var pkt = Data([UInt8(ascii: "M"), UInt8(type), UInt8(id & 0xFF),
-                                    UInt8(parts & 0xFF), UInt8((parts >> 8) & 0xFF),
-                                    UInt8(p & 0xFF), UInt8((p >> 8) & 0xFF),
-                                    UInt8(total & 0xFF), UInt8((total >> 8) & 0xFF),
-                                    UInt8((total >> 16) & 0xFF), UInt8((total >> 24) & 0xFF),
-                                    UInt8(off & 0xFF), UInt8((off >> 8) & 0xFF),
-                                    UInt8((off >> 16) & 0xFF), UInt8((off >> 24) & 0xFF)])
-                    pkt.append(data.subdata(in: off..<(off + len)))
-                    udpDash.sendData(pkt)
-                }
-                bulkKB += total / 1024
+            // 板端 route 缓冲 32KB、raster 缓冲 190KB；分片上限与板端 ROUTE_PARTS_MAX 一致。
+            let cap = type == MapFeeder.TYPE_ROUTE ? 32768 : MapFeeder.MAX_BYTES
+            let packets = bulkPackets(type: type, id: id, data: data, payload: payload)
+            if !packets.isEmpty, packets.count <= 512, data.count <= cap {
+                MapPipelineTrace.event("bulk-udp", ["type": type, "id": id, "bytes": data.count, "parts": packets.count, "payload": payload])
+                for pkt in packets { udpDash.sendData(pkt) }
+                bulkKB += data.count / 1024
+            } else {
+                MapPipelineTrace.event("bulk-udp-skip", ["type": type, "id": id, "bytes": data.count, "parts": packets.count, "cap": cap])
             }
         }
 
@@ -530,28 +533,41 @@ final class BleLink: NSObject, ObservableObject {
         if type==3,bulkPending(type:type,id:id) {return}
         let payload = maxWrite - BULK_HEADER
         if payload < 100 { return }                     // 没协商到大数据包就不发
+        let packets = bulkPackets(type: type, id: id, data: data, payload: payload)
+        if packets.isEmpty || packets.count > 4000 { return }
+        MapPipelineTrace.event("bulk-queued",["type":type,"id":id,"bytes":data.count,"parts":packets.count,"maxWrite":maxWrite,"payload":payload])
+        if type==3,let tail=packets.last {
+            mapReceipt.begin(id:id,tail:tail)
+            mapMeter.begin(id:id,bytes:data.count,at:ProcessInfo.processInfo.systemUptime)
+        }
+        bulkQ.replace(type:type,id:id,packets:packets,prioritize:type==MapFeeder.TYPE_ROUTE)
+        bulkKB += data.count / 1024
+        pump()
+    }
+
+    private static let udpRouteTypes: Set<Int> = [MapFeeder.TYPE_ROUTE, MapFeeder.TYPE_RASTER]
+
+    /// 按固定首部把大块数据切成 'M' 分片；UDP 与 BLE 共用，避免两套上限各改各的。
+    private func bulkPackets(type: Int, id: Int, data: Data, payload: Int) -> [Data] {
+        guard payload > 0, !data.isEmpty else { return [] }
         let parts = (data.count + payload - 1) / payload
-        if parts == 0 || parts > 4000 { return }
-        let total = data.count
-        MapPipelineTrace.event("bulk-queued",["type":type,"id":id,"bytes":total,"parts":parts,"maxWrite":maxWrite,"payload":payload])
+        guard parts > 0 else { return [] }
         var packets: [Data] = []
+        packets.reserveCapacity(parts)
         for p in 0..<parts {
             let off = p * payload
-            let len = min(payload, total - off)
+            let len = min(payload, data.count - off)
             var pkt = Data([UInt8(ascii: "M"), UInt8(type), UInt8(id & 0xFF),
-                            UInt8(parts & 0xFF), UInt8((parts >> 8) & 0xFF), UInt8(p & 0xFF), UInt8((p >> 8) & 0xFF),
-                            UInt8(total & 0xFF), UInt8((total >> 8) & 0xFF), UInt8((total >> 16) & 0xFF), UInt8((total >> 24) & 0xFF),
-                            UInt8(off & 0xFF), UInt8((off >> 8) & 0xFF), UInt8((off >> 16) & 0xFF), UInt8((off >> 24) & 0xFF)])
+                            UInt8(parts & 0xFF), UInt8((parts >> 8) & 0xFF),
+                            UInt8(p & 0xFF), UInt8((p >> 8) & 0xFF),
+                            UInt8(data.count & 0xFF), UInt8((data.count >> 8) & 0xFF),
+                            UInt8((data.count >> 16) & 0xFF), UInt8((data.count >> 24) & 0xFF),
+                            UInt8(off & 0xFF), UInt8((off >> 8) & 0xFF),
+                            UInt8((off >> 16) & 0xFF), UInt8((off >> 24) & 0xFF)])
             pkt.append(data.subdata(in: off..<(off + len)))
             packets.append(pkt)
         }
-        if type==3,let tail=packets.last {
-            mapReceipt.begin(id:id,tail:tail)
-            mapMeter.begin(id:id,bytes:total,at:ProcessInfo.processInfo.systemUptime)
-        }
-        bulkQ.replace(type:type,id:id,packets:packets,prioritize:type==MapFeeder.TYPE_ROUTE)
-        bulkKB += total / 1024
-        pump()
+        return packets
     }
 
     /// 还有大块数据没发完
@@ -847,6 +863,21 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
         pump()
     }
 
+    private func handleMapAck(type t: Int, id: Int, fromUdp: Bool) {
+        MapPipelineTrace.event(fromUdp ? "map-receipt-udp" : "map-receipt", ["type": t, "id": id])
+        // UDP 回执来自仪表盘，不能动 BLE 圆屏的发送队列/收据状态。
+        if !fromUdp {
+            if t==3 {
+                if let result=mapMeter.finish(id:id,at:ProcessInfo.processInfo.systemUptime) {
+                    MapPipelineTrace.event("map-wire-finished",["id":id,"bytes":result.bytes,"seconds":result.seconds,"rate":mapMeter.rate ?? 0])
+                }
+                mapReceipt.acknowledge(id:id)
+            }
+            bulkQ.acknowledge(type: t, id: id)
+        }
+        MapFeeder.shared.onAck(type: t, id: id)
+    }
+
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
         guard p === peripheral else { return }
         guard ch === txChar,error == nil, let d = ch.value else { return }
@@ -896,15 +927,7 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             MusicBridge.shared.refresh(force: true); return
         }
         if parts.first == "K", parts.count >= 3, let t = Int(parts[1]), let id = Int(parts[2]) {
-            MapPipelineTrace.event("map-receipt",["type":t,"id":id])
-            if t==3 {
-                if let result=mapMeter.finish(id:id,at:ProcessInfo.processInfo.systemUptime) {
-                    MapPipelineTrace.event("map-wire-finished",["id":id,"bytes":result.bytes,"seconds":result.seconds,"rate":mapMeter.rate ?? 0])
-                }
-                mapReceipt.acknowledge(id:id)
-            }
-            bulkQ.acknowledge(type: t, id: id)
-            MapFeeder.shared.onAck(type: t, id: id)
+            handleMapAck(type: t, id: id, fromUdp: false)
             return
         }
         if parts.first == "S", parts.count >= 4 {
@@ -925,12 +948,20 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 }
 
-/// SSD201 仪表盘 UDP 发送器。只支持局域网 IPv4 地址；本期不接收板子回报。
+/// SSD201 仪表盘 UDP 发送器。只支持局域网 IPv4 地址。
+/// 同时绑定本地临时端口，接收板端回执 "K,类型,编号" 并回调到主线程。
 private final class UdpDashSender {
     private var sock: Int32 = -1
     private var host = ""
     private var port: UInt16 = 12346
+    private var dest = sockaddr_in()
+    private var haveDest = false
     private let queue = DispatchQueue(label: "motonav.udp-dash", qos: .utility)
+    private let rxQueue = DispatchQueue(label: "motonav.udp-dash.rx", qos: .utility)
+    private var bulkBatch = 0
+
+    /// 收到板端文本回执（主线程回调）。
+    var onAck: ((String) -> Void)?
 
     deinit {
         if sock >= 0 { close(sock) }
@@ -938,10 +969,67 @@ private final class UdpDashSender {
 
     func configure(host: String, port: UInt16) {
         queue.async {
-            guard host != self.host || port != self.port else { return }
-            if self.sock >= 0 { close(self.sock); self.sock = -1 }
-            self.host = host
+            let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard h != self.host || port != self.port else { return }
+            self.host = h
             self.port = port
+            self.haveDest = false
+            self.resolveDestination()
+        }
+    }
+
+    /// 解析目标地址并建立（只建立一次）带本地端口的 UDP socket。
+    private func resolveDestination() {
+        guard !host.isEmpty else { haveDest = false; return }
+        let addr = inet_addr(host)
+        guard addr != 0xffffffff else {
+            haveDest = false
+            MapPipelineTrace.event("udp-bad-host", ["host": host])
+            return
+        }
+        var sa = sockaddr_in()
+        sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sa.sin_family = sa_family_t(AF_INET)
+        sa.sin_port = port.bigEndian
+        sa.sin_addr = in_addr(s_addr: addr)
+        dest = sa
+        haveDest = true
+        ensureSocket()
+    }
+
+    private func ensureSocket() {
+        guard sock < 0 else { return }
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        // 绑定 0 端口：内核分配临时端口，板端 K 回执才会回到这里。
+        var local = sockaddr_in()
+        local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        local.sin_family = sa_family_t(AF_INET)
+        local.sin_port = 0
+        local.sin_addr = in_addr(s_addr: 0)
+        withUnsafePointer(to: &local) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                _ = bind(fd, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        sock = fd
+        startReader(fd)
+    }
+
+    private func startReader(_ fd: Int32) {
+        rxQueue.async { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 256)
+            while true {
+                let n = recv(fd, &buf, buf.count, 0)
+                if n <= 0 {
+                    if n < 0 { Thread.sleep(forTimeInterval: 0.05) }   // 暂时性错误：退避后继续
+                    continue
+                }
+                guard let text = String(bytes: buf[0..<n], encoding: .utf8) else { continue }
+                let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                DispatchQueue.main.async { self?.onAck?(line) }
+            }
         }
     }
 
@@ -966,24 +1054,14 @@ private final class UdpDashSender {
     }
 
     private func write(_ data: Data) {
-        guard !host.isEmpty, data.count > 0 else { return }
-        let addr = inet_addr(host)
-        guard addr != 0xffffffff else { return }
+        guard !host.isEmpty, !data.isEmpty else { return }
+        if !haveDest { resolveDestination() }
+        guard haveDest, sock >= 0 else { return }
 
-        if sock < 0 {
-            sock = socket(AF_INET, SOCK_DGRAM, 0)
-            guard sock >= 0 else { return }
-        }
-
-        var sa = sockaddr_in()
-        sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        sa.sin_family = sa_family_t(AF_INET)
-        sa.sin_port = port.bigEndian
-        sa.sin_addr = in_addr(s_addr: addr)
-
+        var target = dest
         data.withUnsafeBytes { buf in
             guard let ptr = buf.baseAddress else { return }
-            withUnsafePointer(to: &sa) { addrPtr in
+            withUnsafePointer(to: &target) { addrPtr in
                 addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockAddrPtr in
                     _ = sendto(sock, ptr, buf.count, 0,
                                sockAddrPtr,
@@ -991,9 +1069,16 @@ private final class UdpDashSender {
                 }
             }
         }
-        // 板端 UDP 缓冲不大；大块分包每片留 12 ms 间隔，避免连续突发丢片。
+        // 大图分小批突发：每 8 片让出 3ms（约 1.3MB/s），避免一次灌满板端 UDP 接收缓冲；
+        // 控制消息（#p/#v/NAV/P）不受节流，避免被大图阻塞数秒。
         if data.first == UInt8(ascii: "M") {
-            Thread.sleep(forTimeInterval: 0.012)
+            bulkBatch += 1
+            if bulkBatch >= 8 {
+                bulkBatch = 0
+                Thread.sleep(forTimeInterval: 0.003)
+            }
+        } else {
+            bulkBatch = 0
         }
     }
 }

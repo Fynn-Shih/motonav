@@ -97,7 +97,7 @@ final class MapFeeder: ObservableObject {
     private var lastCoverageTrace = Date.distantPast
     private var renderingAvailable=true
     private var canCapture:Bool {renderingAvailable && UIApplication.shared.applicationState == .active}
-    private var buildingMode: Bool { AmapCapturePolicy.supportsBuildings(Settings.shared.theme) && Settings.shared.mapSource == Self.SRC_AMAP && Settings.shared.buildings && BleLink.shared.buildingsSupported }
+    private var buildingMode: Bool { AmapCapturePolicy.supportsBuildings(Settings.shared.theme) && Settings.shared.mapSource == Self.SRC_AMAP && Settings.shared.buildings && BleLink.shared.mapBuildingsEnabled }
 
 
     private var enabled: Bool { Settings.shared.mapOn }
@@ -333,7 +333,7 @@ final class MapFeeder: ObservableObject {
     }
     private func tryUpgradeBuildings() {
         guard enabled,buildingMode,haveChunk,chunkAcked,!chunkBuildingsComplete,
-              BleLink.shared.isReady,!BleLink.shared.bulkPending,
+              BleLink.shared.mapLinkActive,!BleLink.shared.bulkPending,
               Date().timeIntervalSince(lastRoofUpgradeProbe)>=2 else {return}
         lastRoofUpgradeProbe=Date()
         let saved=deferredRoofs.flatMap{p -> MapHandoffBuffer.Packet? in
@@ -519,8 +519,13 @@ final class MapFeeder: ObservableObject {
     }
     private func sendChunk() {
         guard let b = chunkBytes, enabled, Settings.shared.theme != 11,chunkStyle==Settings.shared.theme else { return }
+        guard b.count <= Self.MAX_BYTES else {
+            status = "底图过大（\(b.count / 1024) KB），已跳过"
+            MapPipelineTrace.event("map-too-big", ["bytes": b.count, "cap": Self.MAX_BYTES])
+            return
+        }
         chunkSentAt = Date()
-        let wire = BleLink.shared.buildingsSupported ? b : RasterPacket.forLegacy(b)
+        let wire = BleLink.shared.mapBuildingsEnabled ? b : RasterPacket.forLegacy(b)
         if let coverage=chunkCoverage {
             MapPipelineTrace.event(coverage.isComplete ? "full-send" : "first-send",["type":chunkType,"id":chunkId,"mask":coverage.checkedMask,"bytes":wire.count,"buildings":RasterPacket.isBuilding(wire)])
         }
@@ -544,7 +549,7 @@ final class MapFeeder: ObservableObject {
             for (i, c) in coords.enumerated() { pts[2 * i] = f.x(c.lng); pts[2 * i + 1] = f.y(c.lat) }
             var lp = [Double](repeating: 0, count: lights.count * 2)
             for (i, c) in lights.enumerated() { lp[2 * i] = f.x(c.lng); lp[2 * i + 1] = f.y(c.lat) }
-            let b = MapGeo.encodeRoute(frameId: f.id, pts: pts, maxPts: 20000, lights: lp)
+            let b = MapGeo.encodeRoute(frameId: f.id, pts: pts, maxPts: 2000, lights: lp)   // 板端 ROUTE_PTS=2000
             DispatchQueue.main.async {
                 guard serial == self.routeBuildSerial else { return }
                 self.routeId = (self.routeId + 1) & 0xFF
@@ -615,7 +620,7 @@ final class MapFeeder: ObservableObject {
 
     private func checkResend() {
         let b = BleLink.shared
-        if !b.isReady || b.bulkPending { return }
+        if !b.mapLinkActive || b.bulkPending { return }
         if chunkBytes != nil && !chunkAcked && Date().timeIntervalSince(chunkSentAt) > 2 { sendChunk() }
         if routeBytes != nil && !routeAcked && Date().timeIntervalSince(routeSentAt) > RESEND { sendRoute() }
         if ghostBytes != nil && !ghostAcked && Date().timeIntervalSince(ghostSentAt) > RESEND { sendGhost() }
